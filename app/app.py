@@ -1,179 +1,232 @@
 #!/usr/bin/env python3
-"""Read LED/photodiode measurements from Arduino Mega AVR and plot them live.
-
-Expected serial data format (one line per loop iteration, see 10.ino):
-    N1,<n1>,R,<r>,N2,<n2>,IR,<ir>
-"""
+"""Монитор пульса и сатурации для прошивки 10.ino (115200 бод)."""
 
 import argparse
+import math
 import re
-import sys
 import threading
 import time
 from collections import deque
+from dataclasses import replace
 
-import matplotlib
 import matplotlib.pyplot as plt
-from matplotlib import animation
+import numpy as np
+from matplotlib.animation import FuncAnimation
 from serial import Serial, SerialException
+from serial.tools import list_ports
 
-BAUDRATE = 115200
-LINE_RE = re.compile(r"^N1,(?P<n1>\d+),R,(?P<r>\d+),N2,(?P<n2>\d+),IR,(?P<ir>\d+)")
+from session_log import SessionLog
+from pulse_analysis import DEFAULTS, MISSING, estimate, moving_average
 
-
-def find_port() -> str | None:
-    """Try common Arduino ports and return the first one that opens successfully."""
-    candidates = ["/dev/ttyACM0", "/dev/ttyACM1", "/dev/ttyUSB0", "/dev/ttyUSB1"]
-    for port in candidates:
-        try:
-            s = Serial(port, BAUDRATE, timeout=0.1)
-            s.close()
-            return port
-        except (SerialException, OSError):
-            continue
-    return None
+FRAME = re.compile(rb"N1,(\d{1,4}),R,(\d{1,4}),N2,(\d{1,4}),IR,(\d{1,4})")
 
 
 class Reader:
-    """Continuously reads lines from the serial port, parses and stores samples."""
-
-    def __init__(self, url: str):
-        self.ser = Serial(url, BAUDRATE, timeout=1.0)
+    def __init__(self, port, history_seconds, journal):
+        self.journal = journal
+        self.ser = Serial(port, 115200, timeout=0.2)
+        self.history_seconds = history_seconds
+        self.samples = deque()
         self.lock = threading.Lock()
-        self.samples = deque(maxlen=500)  # (n1, r, n2, ir)
-        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.stop = threading.Event()
+        self.error = ""
+        self.thread = threading.Thread(target=self.read, daemon=True)
         self.thread.start()
 
-    def _run(self) -> None:
-        buffer = b""
-        while True:
-            try:
-                data = self.ser.read(256)
-                if not data:
-                    continue
-                self._parse(buffer + data)
-            except SerialException:
-                print("Serial connection lost, aborting reader.", file=sys.stderr)
-                break
-
-    def _parse(self, data: bytes) -> None:
-        # Keep only whole lines
-        if b"\n" in data:
-            data, _, _ = data.rpartition(b"\n")
-        self._raw = getattr(self, "_raw", b"") + data
-        while b"\n" in self._raw:
-            line, self._raw = self._raw.split(b"\n", 1)
-            line = line.decode(errors="ignore").strip()
-            if not line:
-                continue
-            m = LINE_RE.match(line)
-            if not m:
-                print(f"Unrecognized line: {line!r}", file=sys.stderr)
-                continue
-            try:
-                sample = tuple(int(m[k]) for k in ("n1", "r", "n2", "ir"))
-            except ValueError:
-                print(f"Bad numbers in line: {line!r}", file=sys.stderr)
-                continue
-            with self.lock:
-                self.samples.append(sample)
-
-    def close(self) -> None:
+    def read(self):
+        pending = b""
         try:
-            self.ser.close()
-        except SerialException:
-            pass
+            while not self.stop.is_set():
+                pending += self.ser.read_until(b"\n", size=128)
+                if not pending.endswith(b"\n"):
+                    if len(pending) > 128:
+                        self.journal.write(time.monotonic(), "invalid_frame", status=repr(pending))
+                        pending = b""
+                    continue
+                match = FRAME.fullmatch(pending.strip())
+                if match:
+                    values = tuple(map(int, match.groups()))
+                    if max(values) <= 1023:
+                        self.append_sample(time.monotonic(), values)
+                        pending = b""
+                        continue
+                self.journal.write(time.monotonic(), "invalid_frame", status=repr(pending))
+                pending = b""
+        except (SerialException, OSError):
+            self.error = "Ошибка чтения платы или записи журнала"
+
+    def append_sample(self, now, values):
+        self.journal.sample(now, values)
+        with self.lock:
+            self.samples.append((now, *values))
+            while self.samples[0][0] < now - self.history_seconds:
+                self.samples.popleft()
+
+    def snapshot(self):
+        with self.lock:
+            return list(self.samples)
+
+    def close(self):
+        self.stop.set()
+        self.thread.join()
+        self.ser.close()
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "-p",
-        "--port",
-        help=f"Serial port (default: auto-detect among {['/dev/ttyACM0', '/dev/ttyACM1', '/dev/ttyUSB0', '/dev/ttyUSB1']})",
-    )
-    parser.add_argument(
-        "--duration",
-        type=float,
-        default=0,
-        help="Seconds to run for (0 = until Ctrl+C). Default: 0",
-    )
-    args = parser.parse_args()
+def make_monitor(snapshot, error, calibration, duration, demo, settings, journal):
+    fig, (red_ax, ir_ax, *axes) = plt.subplots(4, 1, figsize=(10, 8))
+    ir_ax.sharex(red_ax)
+    red_ax.tick_params(labelbottom=False)
+    axes[1].sharex(axes[0])
+    fig.subplots_adjust(top=.87, bottom=.08, hspace=.67)
+    fig.canvas.manager.set_window_title("Пульсоксиметр")
+    fig.suptitle("Пульсоксиметр" + (" · демонстрация" if demo else ""), fontsize=18)
+    status = fig.text(.5, .915, "", ha="center")
+    signal_lines = []
+    for ax, title, color in ((red_ax, "Красный канал (R − N1)", "#ac3853"),
+                             (ir_ax, "ИК-канал (IR − N2)", "#157a81")):
+        ax.set_title(title, loc="left")
+        ax.set_ylabel("Отсчёты АЦП")
+        ax.grid(alpha=.24)
+        raw, = ax.plot([], [], ".", color=color, alpha=.22, markersize=2, label="Исходный")
+        smooth, = ax.plot([], [], color=color, label=f"Среднее по {settings.smoothing_samples}")
+        ax.legend(loc="upper right", ncols=2, fontsize="small")
+        signal_lines.append((raw, smooth))
+    pulse_label = "ЧСС без проверки, уд/мин" if settings.unchecked_pulse else "ЧСС, уд/мин"
+    labels = [pulse_label, "SpO₂, %" if calibration else "Отношение каналов R"]
+    lines = []
+    for ax, label, color in zip(axes, labels, ["#ac3853", "#157a81"]):
+        ax.set_ylabel(label)
+        ax.grid(alpha=.24)
+        lines.append(ax.plot([], [], ".-", color=color)[0])
+    axes[-1].set_xlabel("Время от запуска, с")
+    history = deque(maxlen=122)
+    start = journal.start
+    last_demo_sample = start
 
-    port = args.port or find_port()
-    if port is None:
-        print("ERROR: No Arduino port found. Specify one with --port.", file=sys.stderr)
-        sys.exit(1)
-    print(f"Reading from {port} @ {BAUDRATE} baud...")
-
-    reader = Reader(port)
-
-    fig, (ax_top, ax_bottom) = plt.subplots(2, 1, figsize=(10, 7), sharex=False)
-    ax_top.set_title("LED values (R = red pulse, IR = infrared pulse)")
-    ax_top.set_ylabel("ADC value (0-1023)")
-    ax_top.grid(True, alpha=0.3)
-    ax_bottom.set_title(
-        "Baselines (N1 = before, N2 = after red, IR baseline = N1 of next cycle)"
-    )
-    ax_bottom.set_ylabel("ADC value (0-1023)")
-    ax_bottom.grid(True, alpha=0.3)
-    fig.canvas.manager.set_window_title("Biophotonics — LED monitor")
-
-    (line_r,) = ax_top.plot([], [], "r-", label="R (red pulse)", linewidth=1.5)
-    (line_ir,) = ax_top.plot([], [], "b-", label="IR (pulse)", linewidth=1.5)
-    (line_n1,) = ax_bottom.plot([], [], "g-", label="N1 (baseline)", linewidth=1)
-    (line_n2,) = ax_bottom.plot([], [], "m--", label="N2 (post-red)", linewidth=1)
-    ax_top.legend(loc="upper left")
-    ax_bottom.legend(loc="upper left")
-    fig.tight_layout()
-
-    duration = args.duration
-
-    class State:
-        x: list[int] = []
-        r: list[int] = []
-        ir: list[int] = []
-        n1: list[int] = []
-        n2: list[int] = []
-
-    state = State()
-    MAX_POINTS = 200
-
-    def update(frame):
-        with reader.lock:
-            samples = list(reader.samples)
-        print(samples)
-        if samples:
-            state.x.append(len(state.x))
-            state.r.append(samples[-1][1])
-            state.ir.append(samples[-1][3])
-            state.n1.append(samples[-1][0])
-            state.n2.append(samples[-1][2])
-            for attr in ("x", "r", "ir", "n1", "n2"):
-                lst = getattr(state, attr)
-                if len(lst) > MAX_POINTS:
-                    del lst[0]
-
-        for line, attr, ax in (
-            (line_r, "r", ax_top),
-            (line_ir, "ir", ax_top),
-            (line_n1, "n1", ax_bottom),
-            (line_n2, "n2", ax_bottom),
-        ):
-            line.set_data(state.x, getattr(state, attr))
-            ax.set_xlim(0, (len(state.x) - 1) * 1.1 + 10)
-
-        elapsed = frame * 0.2
+    def update(_):
+        nonlocal last_demo_sample
+        now = time.monotonic()
+        elapsed = now - start
         if duration and elapsed >= duration:
-            anim.event_source.stop()
-        return (line_r, line_ir, line_n1, line_n2)
+            plt.close(fig)
+            return
+        samples = snapshot()
+        if len(samples):
+            data = np.asarray(samples)
+            times, n1, red, n2, ir = data.T
+            visible = (times >= max(start, now - 10)) & (times <= now)
+            seconds = times[visible] - start
+            grid = np.arange(seconds[0], seconds[-1], 1 / settings.sample_rate_hz) if seconds.size else seconds
+            width = settings.smoothing_samples
+            for (raw, smooth), signal in zip(signal_lines, (red - n1, ir - n2)):
+                values = signal[visible]
+                raw.set_data(seconds, values)
+                filtered = np.empty(0)
+                if grid.size:
+                    uniform = np.interp(grid, seconds, values)
+                    for gap in np.flatnonzero(np.diff(seconds) > settings.max_gap_s):
+                        uniform[(grid > seconds[gap]) & (grid < seconds[gap + 1])] = np.nan
+                    filtered = moving_average(uniform, width)
+                centers = grid[:len(filtered)] + (width - 1) / (2 * settings.sample_rate_hz)
+                smooth.set_data(centers, filtered)
+                raw.axes.relim()
+                raw.axes.autoscale_view(scalex=False)
+            if demo:
+                for timestamp, *values in data[times > last_demo_sample]:
+                    journal.sample(timestamp, values)
+                last_demo_sample = times[-1]
+        red_ax.set_xlim(max(0, elapsed - 10), max(10, elapsed))
+        bpm, ratio, message = estimate(samples, now, settings)
+        value = ratio
+        if calibration and np.isfinite(ratio):
+            a, b, low, high = calibration
+            value = a + b * ratio
+            if not low <= ratio <= high or not 0 <= value <= 100:
+                value, message = MISSING, "За пределами калибровки"
+        message = error() or message or ("" if calibration else "Для SpO₂ нужна калибровка датчика")
+        status.set_text(message)
+        metrics = (bpm, ratio, value if calibration else MISSING)
+        journal.write(now, "estimate", metrics=[v if np.isfinite(v) else "" for v in metrics], status=message)
+        history.append((elapsed, bpm, value))
+        times, *series = np.asarray(history).T
+        for ax, line, points, label in zip(axes, lines, series, labels):
+            line.set_data(times, points)
+            ax.set_title(f"{label}   {points[-1]:.2f}" if np.isfinite(points[-1]) else f"{label}   —", loc="left")
+            ax.relim()
+            ax.autoscale_view(scalex=False)
+        axes[-1].set_xlim(max(0, elapsed - 60), max(10, elapsed))
 
-    anim = animation.FuncAnimation(fig, update, interval=200, blit=False)
+    anim = FuncAnimation(fig, update, interval=500, cache_frame_data=False)
+    return fig, anim
 
+
+def demo_samples(now, origin, settings):
+    times = now + np.arange(-settings.history_seconds, 0.001, 1 / settings.sample_rate_hz)
+    wave = np.sin(2 * np.pi * 1.2 * (times - origin))
+    dark = np.full_like(times, 40)
+    return np.column_stack((times, dark, 340 + 6 * wave, dark, 440 + 16 * wave))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("-p", "--port", help="Порт Arduino, например /dev/ttyACM0")
+    source.add_argument("--demo", action="store_true", help="Синтетический сигнал и демонстрационная калибровка")
+    parser.add_argument("--log", metavar="FILE", help="Путь для нового CSV-журнала (по умолчанию logs/ внутри проекта)")
+    parser.add_argument("--duration", type=float, default=0, help="Время работы в секундах")
+    parser.add_argument("--calibration", type=float, nargs=4, metavar=("A", "B", "R_MIN", "R_MAX"),
+                        help="Калибровка датчика SpO₂ = A + B × R и её проверенный диапазон R")
+    parser.add_argument(
+        "--pulse-intervals", type=int, default=DEFAULTS.interval_count, metavar="N",
+        help="Число последних полных межударных интервалов для усреднения ЧСС (по умолчанию %(default)s)",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--checked-pulse", dest="unchecked_pulse", action="store_false",
+                      help="Проверять качество ИК-сигнала и интервалов (по умолчанию)")
+    mode.add_argument("--unchecked-pulse", action="store_true",
+                        help="Показывать частоту ИК-пиков без проверки качества сигнала и интервалов")
+    parser.set_defaults(unchecked_pulse=False)
+    args = parser.parse_args()
+    if args.pulse_intervals < 1:
+        parser.error("--pulse-intervals должно быть положительным целым числом")
+    settings = replace(DEFAULTS, interval_count=args.pulse_intervals, unchecked_pulse=args.unchecked_pulse)
+    cal = args.calibration
+    if cal and (not all(map(math.isfinite, cal)) or not 0 <= cal[2] < cal[3]):
+        parser.error("Проверьте коэффициенты и границы диапазона R")
+    reader = None
+    if args.demo:
+        origin = time.monotonic()
+
+        def snapshot():
+            return demo_samples(time.monotonic(), origin, settings)
+
+        cal = cal or (110, -25, 0.2, 1.2)  # demo only
+    else:
+        port = args.port or next((p.device for p in list_ports.comports()
+                                  if p.vid is not None or p.device.startswith(("/dev/ttyACM", "/dev/ttyUSB"))), None)
+        if not port:
+            parser.exit(1, "Плата не найдена. Укажите --port или запустите --demo.\n")
     try:
+        journal = SessionLog(args.log, demo=args.demo)
+    except OSError as exc:
+        parser.exit(1, f"Не удалось создать CSV-журнал: {exc}\n")
+    try:
+        if not args.demo:
+            try:
+                reader = Reader(port, settings.history_seconds, journal)
+            except (SerialException, OSError) as exc:
+                parser.exit(1, f"Не удалось открыть {port}: {exc}\n")
+            snapshot = reader.snapshot
+        mode_name = "unchecked" if settings.unchecked_pulse else "checked"
+        journal.write(time.monotonic(), "mode", status=mode_name)
+        print(f"Журнал: {journal.path}", flush=True)
+        fig, anim = make_monitor(snapshot, lambda: reader.error if reader else "", cal,
+                                 args.duration, args.demo, settings, journal)
         plt.show()
     finally:
-        reader.close()
+        if reader:
+            reader.close()
+        journal.file.close()
 
 
 if __name__ == "__main__":
