@@ -1,43 +1,37 @@
-// Pin definitions
-const int LED_PIN = 2;
+const int LED1_PIN = 2;
+const int LED2_PIN = 4;
 const int PHOTODIODE_PIN = A0;
 
-// Variables for the LED timer
-unsigned long previousMillis = 0;
-const long ledInterval = 500; // Blink every 500 milliseconds (0.5 seconds)
-int ledState = LOW;           // Track whether the LED is currently ON or OFF
-
 void setup() {
-  pinMode(LED_PIN, OUTPUT);
-  Serial.begin(9600);
+    pinMode(LED1_PIN, OUTPUT);
+    pinMode(LED2_PIN, OUTPUT);
+    Serial.begin(115200);
 }
 
 void loop() {
-  // 1. READ THE PHOTODIODE (Happens continuously, thousands of times a second)
-  int photodiodeValue = analogRead(PHOTODIODE_PIN);
-  
-  // Optional: Print the value to your computer
-  Serial.print("Photodiode Value: ");
-  Serial.println(photodiodeValue);
+    int n1 = analogRead(PHOTODIODE_PIN);
 
-  // 2. CHECK THE TIMER FOR THE LED (Asynchronous check)
-  unsigned long currentMillis = millis();
+    // 1. Red pulse + settle
+    digitalWrite(LED1_PIN, HIGH);
+    delayMicroseconds(1400);
+    int r = analogRead(PHOTODIODE_PIN);
+    digitalWrite(LED1_PIN, LOW);
+    delayMicroseconds(1400); // Let photodiode/op-amp discharge back to baseline!
 
-  if (currentMillis - previousMillis >= ledInterval) {
-    // Save the last time you blinked the LED
-    previousMillis = currentMillis;
+    // 2. Ambient 2 (should now match n1 closely)
+    int n2 = analogRead(PHOTODIODE_PIN);
 
-    // If the LED is off, turn it on and vice-versa:
-    if (ledState == LOW) {
-      ledState = HIGH;
-    } else {
-      ledState = LOW;
-    }
+    // 3. IR pulse + settle
+    digitalWrite(LED2_PIN, HIGH);
+    delayMicroseconds(1400);
+    int ir = analogRead(PHOTODIODE_PIN);
+    digitalWrite(LED2_PIN, LOW);
+    delayMicroseconds(1400); // Discharge before next loop's n1
 
-    // Apply the new state to the physical pin
-    digitalWrite(LED_PIN, ledState);
-  }
-  
-  // You can add other immediate tasks here, and they won't interfere
+    Serial.print("N1,"); Serial.print(n1);
+    Serial.print(",R,"); Serial.print(r);
+    Serial.print(",N2,"); Serial.print(n2);
+    Serial.print(",IR,"); Serial.println(ir);
 }
+
 
