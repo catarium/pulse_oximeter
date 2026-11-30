@@ -29,7 +29,7 @@ monitor:
 		echo "ERROR: No connected board found matching $(BOARD)"; \
 		exit 1; \
 	fi
-	arduino-cli monitor -p $(PORT) --config baudrate=9600
+	arduino-cli monitor -p $(PORT) --config baudrate=115200
 
 # Helper target to check what port was detected
 check-port:
