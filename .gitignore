@@ -39,3 +39,9 @@
 build/
 
 # End of https://www.toptal.com/developers/gitignore/api/c++
+
+# Local measurement sessions
+/logs/
+
+__pycache__/
+/.venv/
